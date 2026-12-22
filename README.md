@@ -364,12 +364,12 @@ PASS  the harness records a false check, a missing exception and two wrong excep
 PASS  a failed assertion turns the footer red, names it and exits 1  <-- pinned defect
 PASS  importing the module defines main and runs nothing
 ----------------------------------------------------------------------
-726 assertions, 0 failed
+739 assertions, 0 failed
 ```
 
 The block above is an excerpt of the real run, not the whole output. Each `...` line stands for omitted `PASS` lines, every line shown is
 verbatim from a fresh run in the same order, and the footer is the count of the whole run. A run
-prints 726 assertions in all. The count is 726 on Windows with Python 3.13, 3.12 and 3.9, and on
+prints 739 assertions in all. The count is 739 on Windows with Python 3.13, 3.12 and 3.9, and on
 Linux with Python 3.12. Python 3.9 was not run on Linux. Every run prints the same lines.
 
 ## Requirements
@@ -465,6 +465,7 @@ python svcsource.py --server https://gis.example.com/arcgis --user gis_admin \
 | `--locator` | none | A locator file a rebuild writes. Prints which geocode services read it, serve a copy of it, or may use it. Repeat the flag for more than one. An empty value is a usage error. |
 | `--recycle-with` | none | An inventory CSV this tool wrote for another site, which joins the recycle skew check. Repeat the flag for more than one. |
 | `--aprx-dir` | none | A folder of `.aprx` projects. Each service is paired with one, or refused as `AMBIGUOUS`. The folder is walked, never written. |
+| `--retired-host` | none | A machine that was switched off. The run fails when a service or a registered data store points at it. Repeat the flag for more than one. |
 | `--timeout` | `30` | Seconds to wait for one Admin API call. |
 | `--insecure` | off | Skip TLS verification, for a site behind an internal CA, and allow an `http://` server or portal url. |
 | `--self-test` | off | Run the offline assertions and exit. |
@@ -700,6 +701,31 @@ Every `UNKNOWN` verdict and every `UNSETTLED` one exits 1. That is the code a re
 gate on. `READS` and `COPY` do not change the code on their own: a `COPY` verdict anywhere on the
 site still exits 3.
 
+## What still points at a server that is gone: `--retired-host`
+
+A service on a retired database server can keep drawing from cache and fail only when somebody
+opens the layer. A registered data store that no service reads today breaks the next publish.
+
+```
+python svcsource.py --server https://gis.example.com/arcgis --user siteadmin \
+    --retired-host dbserver1 --retired-host fileserver1
+```
+
+```
+on a retired host: 2
+  data store /enterpriseDatabases/main: DBSERVER1
+  data store /fileShares/base: fileserver1
+```
+
+The host comes from the connection string, without its instance and port, or from a UNC path. A
+short name matches the full name of the same machine. Two full names must be the same. A service
+whose data was copied to the server is not reported. Exit 6 means at least one was found, and exit
+1 means that the data store could not be read.
+
+It does not look a name up. A DNS alias or a SQL Server alias that leads to the retired machine is
+a different name, so give each alias its own `--retired-host`. The check ran against the
+self-test's stub, and not against a real data store.
+
 ## Recycle skew: `--recycle-with`
 
 Two sites can recycle their services in the same minute against one geodatabase. Every service on
@@ -884,14 +910,15 @@ reports the ID matching the service's own type and lists all of them in the colu
 | Code | Meaning |
 |---|---|
 | 0 | Every data source was read, no geocode service serves a copied locator, and every service that can have a portal item has one. |
-| 1 | A data source or a service's own JSON could not be read, a `--portal` search did not answer or found no item, a `--locator` target could not be settled, or `--aprx-dir` paired no service at all and found no ambiguity. The inventory is incomplete. |
+| 1 | A data source or a service's own JSON could not be read, a `--portal` search did not answer or found no item, a `--locator` target could not be settled, `--retired-host` could not read the data store, or `--aprx-dir` paired no service at all and found no ambiguity. The inventory is incomplete. |
 | 2 | The site could not be read, a local input (`--recycle-with`, `--aprx-dir`) exists but could not be read, or a file could not be written. No inventory is given. A path that does not exist is a usage error, code 64. |
 | 3 | Every data source was read, and at least one geocode service serves a copied locator. |
 | 4 | Every data source was read, and `--aprx-dir` found a service that two or more projects match. |
 | 5 | Every data source was read, and a service of a type that can have a portal item has none in its own record, and no `--portal` search was run. |
+| 6 | Every data source was read, and a service or a registered data store is on a `--retired-host`. |
 | 64 | Usage error. |
 
-When one run has several findings, the order is 2, then 1, then 4, then 3, then 5. An unread source wins,
+When one run has several findings, the order is 2, then 1, then 6, then 4, then 3, then 5. An unread source wins,
 because the inventory is then incomplete. A refused pairing outranks a copied locator, because the
 pairing a republish needs was not made. A site that cannot be read exits 2 and prints no inventory
 at all. A partial inventory is worse than none: the services it missed are exactly the ones nobody

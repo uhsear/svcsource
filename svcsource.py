@@ -56,13 +56,17 @@ services on one geodatabase that recycle in the same minute, on this site or
 across the inventories of other sites. --aprx-dir pairs each service with its
 .aprx and refuses, as AMBIGUOUS, when two projects match.
 
+--retired-host NAME names a server that was switched off. The run then fails
+when a service or a registered data store still points at it.
+
 The password comes from SVCSOURCE_PASSWORD or an unechoed prompt, never from
 argv. Exit codes: 0 every service resolved, 1 at least one data source could
 not be read, 2 the site could not be read, 3 every source was read and at least
 one geocode service serves a copied locator, 4 every source was read and
 --aprx-dir found a service that matches two or more projects, 5 every source
 was read and a service that can have a portal item has none and no --portal
-search was run, 64 usage error.
+search was run, 6 every source was read and one is on a --retired-host, 64
+usage error.
 """
 
 from __future__ import print_function
@@ -243,6 +247,7 @@ NORMALISED_COLUMNS = ("recycle_start", "recycle_interval")
 # asked for once per run, and only when a locator-backed service needs it.
 FIND_ITEMS = "/admin/data/findItems"
 FOLDER_QUERY = {"parentPath": "/fileShares", "types": "folder"}
+DATABASE_QUERY = {"parentPath": "/enterpriseDatabases", "types": "egdb"}
 
 COLUMNS = ("folder", "service", "type", "path", "status", "source_item_id",
            "all_item_ids", "by_reference", "dataset", "server", "instance",
@@ -674,6 +679,61 @@ def registered_folders(body):
                    in ("server", "serveronly"))
         out.append((path.strip(), managed))
     return out
+
+
+def machine_of(server="", path=""):
+    """The machine in a SERVER value, or the one a UNC path names."""
+    if server:
+        return re.sub(r"^tcp:", "", server.strip(),
+                      flags=re.I).split("\\")[0].split(",")[0].split(":")[0]
+    path = path.strip().replace("/", "\\")
+    return path[2:].split("\\")[0] if path.startswith("\\\\") else ""
+
+
+def same_machine(one, other):
+    """True for one name, and for a short name beside its full one."""
+    one, other = one.strip().lower(), other.strip().lower()
+    if "." in one and "." in other:
+        return one == other
+    return bool(one) and one.split(".")[0] == other.split(".")[0]
+
+
+def data_stores(get_json, root):
+    """[(data store path, machine)] for every registered folder and database.
+
+    The machine is "" for a local folder. A database whose connection names no
+    machine is a failure, because nothing can say where it is.
+    """
+    out = {}
+    for query in (FOLDER_QUERY, DATABASE_QUERY):
+        body = get_json("%s%s" % (root, FIND_ITEMS), query)
+        if not isinstance(body.get("items"), list):
+            raise RuntimeError("the data store did not list its items")
+        for item in dict_entries(body["items"]):
+            info = item.get("info")
+            info = info if isinstance(info, dict) else {}
+            conn = info.get("connectionString")
+            server = parse_conn(conn if isinstance(conn, str)
+                                else "")["server"]
+            folder = info.get("path")
+            if not server and not isinstance(folder, str):
+                raise RuntimeError("the data store item %s names no machine"
+                                   % item.get("path"))
+            out["%s" % item.get("path")] = machine_of(server, folder or "")
+    return sorted(out.items())
+
+
+def on_retired(rows, stores, retired):
+    """A line for each service and data store that is on a retired machine.
+
+    A COPIED row is left out: its data is on the ArcGIS server.
+    """
+    found = [(row.get("path", ""), machine_of(row.get("server", ""),
+                                              row.get("database", "")))
+             for row in rows if row.get("status") != COPIED]
+    found += [("data store %s" % path, machine) for path, machine in stores]
+    return sorted(set("%s: %s" % pair for pair in found
+                      if any(same_machine(pair[1], name) for name in retired)))
 
 
 def locator_verdict(workspace, connection, folders, flag=""):
@@ -1287,10 +1347,12 @@ def unsearched_blank_item(row):
                    (JSON_UNREAD, PORTAL_FAILED, PORTAL_NO_ITEM, PORTAL_MANY))
 
 
-def summarize(rows, unsettled=0):
+def summarize(rows, unsettled=0, retired=None, stores_failed=""):
     """Counts the summary prints and the gate reads.
 
     unsettled is how many --locator targets the tool could not settle.
+    retired is on_retired(), or None without --retired-host. stores_failed says
+    why the data store could not be read for it.
     """
     services = []
     seen = set()
@@ -1341,6 +1403,8 @@ def summarize(rows, unsettled=0):
                         if PORTAL_MANY in r.get("note", "")],
         "no_item_id": [r for r in services if unsearched_blank_item(r)],
         "locator_unsettled": unsettled,
+        "retired": retired,
+        "stores_failed": stores_failed,
         "aprx_paired": len(paired),
         "aprx_ambiguous": [r for r in services if r.get("aprx") == AMBIGUOUS],
         "aprx_missing": len([r for r in services
@@ -1380,6 +1444,13 @@ def describe(summary, sample=10):
         out.append("locators copied to the server: %d geocode service(s). "
                    "Rebuilding the source locator does not update these; "
                    "overwrite the service." % summary["copied_locators"])
+    if summary["retired"] is not None:
+        out.append("")
+        out.append("on a retired host: %d" % len(summary["retired"]))
+        out.extend("  %s" % line for line in summary["retired"])
+        if summary["stores_failed"]:
+            out.append("  the data store was not checked: %s"
+                       % summary["stores_failed"])
     ambiguous = summary["aprx_ambiguous"]
     if summary["aprx_paired"] or ambiguous or summary["aprx_missing"]:
         out.append("")
@@ -1469,7 +1540,8 @@ def aprx_none_paired(summary):
 def exit_code(summary):
     """1 when any data source, service JSON, --portal search or --locator
     answer was not settled, or a --portal search found no item, or
-    --aprx-dir paired no service at all, else 4 when --aprx-dir found a
+    --aprx-dir paired no service at all, or --retired-host could not read the
+    data store, else 6 when something is on a retired host, else 4 when --aprx-dir found a
     service that two projects match, else 3 when a geocode service serves a
     copied locator, else 5 when a service that can have a portal item has
     none in its own record and no --portal search was run, else 0.
@@ -1486,9 +1558,11 @@ def exit_code(summary):
     if (summary["unresolved"] or summary["json_unread"]
             or summary["portal_failed"] or summary["portal_no_item"]
             or summary["portal_many"]
-            or summary["locator_unsettled"]
+            or summary["locator_unsettled"] or summary["stores_failed"]
             or aprx_none_paired(summary)):
         return 1
+    if summary["retired"]:
+        return 6
     if summary["aprx_ambiguous"]:
         return 4
     if summary["copied_locators"]:
@@ -1524,6 +1598,13 @@ def verdict_line(summary):
         return ("FAIL: %d --locator target(s) could not be settled. The tool "
                 "cannot say that no service reads them."
                 % summary["locator_unsettled"])
+    if code == 1 and summary["stores_failed"]:
+        return ("FAIL: the data store could not be read, so the tool cannot "
+                "say that nothing in it is on a retired host.")
+    if code == 6:
+        return ("RETIRED HOST: every data source was read, and %d service(s) "
+                "and data store item(s) are on a retired host."
+                % len(summary["retired"]))
     if code == 1:
         return ("FAIL: --aprx-dir paired none of the %d service(s). Check "
                 "the folder. The tool cannot say which project a republish "
@@ -5632,6 +5713,93 @@ def self_test():
               "FAIL: 2 --locator target(s) could not be settled"),
           "an unsettled --locator target fails the run with its own last "
           "line  <-- pinned defect")
+    # ---- retired hosts
+    check([machine_of(s) for s in ("OLDDB", "OLDDB\\SQL2019", "tcp:OLDDB,1433",
+                                   "OLDDB:1521/orcl")] == ["OLDDB"] * 4
+          and machine_of("", "\\" * 2 + "files\\gis\\a.gdb") == "files"
+          and machine_of("", "//files/gis") == "files"
+          and machine_of("", "D:\\gis\\a.gdb") == "",
+          "an instance, a port and a share path all give the machine  "
+          "<-- pinned defect")
+    check(same_machine("olddb", "OLDDB.example.com")
+          and same_machine("OLDDB.example.com", "olddb")
+          and not same_machine("olddb.one.example", "olddb.two.example")
+          and not same_machine("olddb", "olddb2")
+          and not same_machine("", ""),
+          "a short name matches its full one, and two full names must be the "
+          "same  <-- pinned defect")
+
+    asked = []
+
+    def retired_run(data_items, names, server="DBHOST1", by_reference="true"):
+        site = Site(
+            folders={"": {"folders": [], "services": [
+                {"serviceName": "Roads", "type": "MapServer"}]}},
+            services={"Roads.MapServer": SITE_SERVICES[
+                "Transport/Roads.MapServer"]},
+            manifests={"Roads.MapServer": {"databases": [{
+                "byReference": by_reference,
+                "onServerConnectionString":
+                    "SERVER=%s;DATABASE=gis;PASSWORD=zqleak" % server,
+                "datasets": [{"onServerName": "gis.roads"}]}]}},
+            data_items=data_items)
+        argv = ["--server", ROOT, "--user", "adm"]
+        for name in names:
+            argv += ["--retired-host", name]
+        saved = os.environ.get(SECRET_ENV)
+        os.environ[SECRET_ENV] = "hunter2"
+        try:
+            return captured(lambda: serving(site, lambda: main(argv)))
+        finally:
+            asked[:] = [t for t in site.targets if FIND_ITEMS in t]
+            os.environ.pop(SECRET_ENV)
+            if saved is not None:
+                os.environ[SECRET_ENV] = saved
+
+    STORES = {"items": [
+        {"path": "/enterpriseDatabases/main", "info": {
+            "connectionString": "ENCRYPTED_PASSWORD=zqleak;SERVER=OLDDB;"
+                                "INSTANCE=sde:sqlserver:OLDDB\\GIS;"
+                                "DATABASE=gis"}},
+        {"path": "/fileShares/base", "info": {
+            "path": "\\" * 2 + "oldfiles\\gis"}},
+        {"path": "/fileShares/local", "info": {"path": "D:\\gis"}}]}
+    code, text = retired_run(STORES, [])
+    check(code == 0 and "retired" not in text,
+          "without --retired-host nothing about it is printed")
+    code, text = retired_run(STORES, ["gone"])
+    check(code == 0 and "on a retired host: 0" in text,
+          "a host nothing points at passes, and the count says so")
+    code, text = retired_run(STORES, ["dbhost1.example.com"])
+    check(code == 6 and "  Roads.MapServer: DBHOST1" in text
+          and "RETIRED HOST: every data source was read, and 1" in text,
+          "a service that still reads a retired database exits 6  "
+          "<-- pinned defect")
+    code, text = retired_run(STORES, ["olddb", "OLDFILES"])
+    check(code == 6 and "data store /enterpriseDatabases/main: OLDDB" in text
+          and "data store /fileShares/base: oldfiles" in text
+          and "zqleak" not in text,
+          "so does a registered database or folder that no service reads, and "
+          "no password is printed  <-- pinned defect")
+    check(len(asked) == 2 and "fileShares" in asked[0]
+          and "enterpriseDatabases" in asked[1],
+          "the registered folders and the registered databases are both asked "
+          "for  <-- pinned defect")
+    code, text = retired_run(STORES, ["dbhost1"], by_reference="false")
+    check(code == 0 and "on a retired host: 0" in text,
+          "a service on copied data does not read the retired host")
+    code, text = retired_run(None, ["gone"])
+    check(code == 1 and "the data store was not checked" in text
+          and "FAIL: the data store could not be read" in text,
+          "a data store that does not answer fails the run  <-- pinned defect")
+    for broken in ({}, {"items": [{"path": "/enterpriseDatabases/x",
+                                   "info": {}}]},
+                   {"items": [{"path": "/enterpriseDatabases/x"}]}):
+        check(retired_run(broken, ["gone"])[0] == 1,
+              "a data store answer that names no machine fails the run too")
+    check(retired_run(STORES, [" "])[0] == 64,
+          "a blank --retired-host is a usage error")
+
     check(exit_code(dict(sj, json_unread=[], aprx_ambiguous=[1],
                          unresolved=[1])) == 1,
           "an unread source outranks an AMBIGUOUS project")
@@ -6218,6 +6386,11 @@ def _parse(argv):
                     help="a folder of .aprx projects to pair each service "
                          "with. Two matching projects are AMBIGUOUS and exit "
                          "4")
+    ap.add_argument("--retired-host", dest="retired_host", action="append",
+                    default=[], metavar="NAME",
+                    help="a machine that was switched off. Fail when a "
+                         "service or a registered data store points at it. "
+                         "Repeat the flag for more than one.")
     ap.add_argument("--timeout", type=int, default=HTTP_TIMEOUT,
                     help="seconds to wait for one Admin API call (default %d)"
                          % HTTP_TIMEOUT)
@@ -6310,6 +6483,9 @@ def main(argv=None):
         if not path.strip():
             print("error: --locator needs a locator path.", file=sys.stderr)
             return 64
+    if not all(name.strip() for name in args.retired_host):
+        print("error: --retired-host needs a machine name.", file=sys.stderr)
+        return 64
     for number, path in enumerate(args.recycle_with):
         if not os.path.isfile(path):
             print("error: --recycle-with %s is not a file." % path,
@@ -6365,6 +6541,13 @@ def main(argv=None):
                          dump_manifest=(None if dumps is None
                                         else dumps.__setitem__),
                          projects=projects)
+        stores, stores_failed = [], ""
+        if args.retired_host:
+            try:
+                stores = data_stores(get_json, root)
+            except RuntimeError as exc:
+                stores_failed = redact(exc, secret, token, portal_secret,
+                                       portal_token)
     except RuntimeError as exc:
         # Exit 2 rather than 1. A site that could not be read is a different
         # fact from a site whose data sources could not all be resolved, and
@@ -6388,7 +6571,9 @@ def main(argv=None):
         answers.append((path, users, locator_unmatched(rows, users)))
     summary = summarize(rows, sum(1 for where, users, unmatched in answers
                                   if locator_unsettled(where, users,
-                                                       unmatched)))
+                                                       unmatched)),
+                        on_retired(rows, stores, args.retired_host)
+                        if args.retired_host else None, stores_failed)
     # Written before anything is printed, so that nothing printed can stop
     # the file being written.
     wrote = []
